@@ -15,11 +15,15 @@
 (define-constant err-order-not-found (err u106))
 (define-constant err-invalid-price (err u107))
 (define-constant err-self-trade (err u108))
+(define-constant err-no-dividends (err u109))
+(define-constant err-already-claimed (err u110))
+(define-constant err-insufficient-dividend-funds (err u111))
 
 (define-data-var next-stock-id uint u0)
 (define-data-var next-order-id uint u0)
 (define-data-var platform-fee-rate uint u250)
 (define-data-var total-platform-fees uint u0)
+(define-data-var next-dividend-id uint u0)
 
 (define-map stocks
   { stock-id: uint }
@@ -65,6 +69,27 @@
 (define-map user-portfolios
   { user: principal }
   { total-value: uint, last-updated: uint }
+)
+
+(define-map dividend-declarations
+  { dividend-id: uint }
+  {
+    stock-id: uint,
+    total-amount: uint,
+    amount-per-token: uint,
+    declared-at: uint,
+    snapshot-supply: uint,
+    is-active: bool
+  }
+)
+
+(define-map dividend-claims
+  { dividend-id: uint, claimant: principal }
+  { 
+    claimed-amount: uint,
+    claimed-at: uint,
+    has-claimed: bool
+  }
 )
 
 (define-private (min-uint (a uint) (b uint))
@@ -343,6 +368,84 @@
   )
 )
 
+(define-public (declare-dividend (stock-id uint) (total-dividend-amount uint))
+  (let
+    (
+      (stock-info (unwrap! (map-get? stocks { stock-id: stock-id }) err-not-found))
+      (dividend-id (var-get next-dividend-id))
+      (snapshot-supply (get total-supply stock-info))
+      (amount-per-token (/ total-dividend-amount snapshot-supply))
+      (current-height stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (get is-active stock-info) err-stock-not-listed)
+    (asserts! (> total-dividend-amount u0) err-invalid-amount)
+    (asserts! (> snapshot-supply u0) err-invalid-amount)
+    
+    (try! (stx-transfer? total-dividend-amount tx-sender (as-contract tx-sender)))
+    
+    (map-set dividend-declarations
+      { dividend-id: dividend-id }
+      {
+        stock-id: stock-id,
+        total-amount: total-dividend-amount,
+        amount-per-token: amount-per-token,
+        declared-at: current-height,
+        snapshot-supply: snapshot-supply,
+        is-active: true
+      }
+    )
+    
+    (var-set next-dividend-id (+ dividend-id u1))
+    (ok dividend-id)
+  )
+)
+
+(define-public (claim-dividend (dividend-id uint))
+  (let
+    (
+      (dividend-info (unwrap! (map-get? dividend-declarations { dividend-id: dividend-id }) err-no-dividends))
+      (existing-claim (map-get? dividend-claims { dividend-id: dividend-id, claimant: tx-sender }))
+      (user-balance (get-stock-balance (get stock-id dividend-info) tx-sender))
+      (claimable-amount (* user-balance (get amount-per-token dividend-info)))
+      (current-height stacks-block-height)
+    )
+    (asserts! (get is-active dividend-info) err-no-dividends)
+    (asserts! (> user-balance u0) err-insufficient-balance)
+    (asserts! (> claimable-amount u0) err-invalid-amount)
+    (asserts! (is-none existing-claim) err-already-claimed)
+    
+    (map-set dividend-claims
+      { dividend-id: dividend-id, claimant: tx-sender }
+      {
+        claimed-amount: claimable-amount,
+        claimed-at: current-height,
+        has-claimed: true
+      }
+    )
+    
+    (try! (as-contract (stx-transfer? claimable-amount (as-contract tx-sender) tx-sender)))
+    (ok claimable-amount)
+  )
+)
+
+(define-public (close-dividend-distribution (dividend-id uint))
+  (let
+    (
+      (dividend-info (unwrap! (map-get? dividend-declarations { dividend-id: dividend-id }) err-no-dividends))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (get is-active dividend-info) err-no-dividends)
+    
+    (map-set dividend-declarations
+      { dividend-id: dividend-id }
+      (merge dividend-info { is-active: false })
+    )
+    
+    (ok true)
+  )
+)
+
 (define-read-only (get-stock-info (stock-id uint))
   (map-get? stocks { stock-id: stock-id })
 )
@@ -496,5 +599,54 @@
       })
       err-not-found
     )
+  )
+)
+
+(define-read-only (get-dividend-info (dividend-id uint))
+  (map-get? dividend-declarations { dividend-id: dividend-id })
+)
+
+(define-read-only (get-dividend-claim (dividend-id uint) (claimant principal))
+  (map-get? dividend-claims { dividend-id: dividend-id, claimant: claimant })
+)
+
+(define-read-only (calculate-claimable-dividend (dividend-id uint) (user principal))
+  (let
+    (
+      (dividend-info (map-get? dividend-declarations { dividend-id: dividend-id }))
+      (existing-claim (map-get? dividend-claims { dividend-id: dividend-id, claimant: user }))
+    )
+    (if (and (is-some dividend-info) (is-none existing-claim))
+      (let
+        (
+          (dividend-data (unwrap-panic dividend-info))
+          (user-balance (get-stock-balance (get stock-id dividend-data) user))
+        )
+        (if (and (get is-active dividend-data) (> user-balance u0))
+          (ok (* user-balance (get amount-per-token dividend-data)))
+          (ok u0)
+        )
+      )
+      (ok u0)
+    )
+  )
+)
+
+(define-read-only (get-next-dividend-id)
+  (var-get next-dividend-id)
+)
+
+(define-read-only (get-user-dividend-history (user principal) (dividend-id uint))
+  (let
+    (
+      (dividend-info (get-dividend-info dividend-id))
+      (claim-info (get-dividend-claim dividend-id user))
+      (claimable (calculate-claimable-dividend dividend-id user))
+    )
+    {
+      dividend-info: dividend-info,
+      claim-info: claim-info,
+      claimable-amount: claimable
+    }
   )
 )
